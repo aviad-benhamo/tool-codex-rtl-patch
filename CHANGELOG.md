@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-03
+
 ### Fixed
 
 - Dynamically resolved the webview renderer ASAR archive (`webview.asar` in
@@ -20,13 +22,6 @@ All notable changes to this project will be documented in this file.
   after Store updates.
 - Staged rebuilds in a sibling temporary directory (`app.staging`) and promoted
   atomically with rollback so failed rebuilds preserve the existing RTL copy.
-
-### Added
-
-- Wrote rebuild transcripts to `%LOCALAPPDATA%\OpenAI\CodexRtl\logs\rebuild-latest.log`
-  and failure summaries to `last-rebuild-error.txt`, surfacing the failing step,
-  error message, and log path in the launcher error dialog.
-
 - Elevated the automatic RTL rebuild after a Codex Desktop update so its
   package-identity registration can complete instead of failing with exit code
   1 when launched from a standard user shortcut.
@@ -41,6 +36,9 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- Wrote rebuild transcripts to `%LOCALAPPDATA%\OpenAI\CodexRtl\logs\rebuild-latest.log`
+  and failure summaries to `last-rebuild-error.txt`, surfacing the failing step,
+  error message, and log path in the launcher error dialog.
 - Added a Browser Use compatibility investigation record with the tested
   hypotheses, reverted experiments, current operating guidance, and an
   update-revalidation checklist.
