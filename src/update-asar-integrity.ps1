@@ -18,6 +18,7 @@ param(
     [Parameter(Mandatory = $true)][string]$SourceAsarPath,
     [Parameter(Mandatory = $true)][string]$PatchedAsarPath,
     [Parameter(Mandatory = $true)][string]$RuntimeExecutablePath,
+    [string]$AsarRelativePath = 'resources\app.asar',
     [switch]$DryRun,
     [switch]$OutputJson
 )
@@ -94,7 +95,9 @@ $runtimeBytes = [System.IO.File]::ReadAllBytes($RuntimeExecutablePath)
 $runtimeText = [System.Text.Encoding]::ASCII.GetString($runtimeBytes)
 $sourceHashIndexes = @(Get-OccurrenceIndexes $runtimeText $sourceHeaderHash)
 $patchedHashIndexes = @(Get-OccurrenceIndexes $runtimeText $patchedHeaderHash)
-$integrityMarker = '"file":"resources\\app.asar"'
+$normalizedRelativePath = $AsarRelativePath.Replace('/', '\').TrimStart('\')
+$escapedRelativePath = $normalizedRelativePath.Replace('\', '\\')
+$integrityMarker = "`"file`":`"$escapedRelativePath`""
 $hasIntegrityMarker = $runtimeText.IndexOf(
     $integrityMarker,
     [StringComparison]::OrdinalIgnoreCase
@@ -139,6 +142,7 @@ if ($sourceHeaderHash -eq $patchedHeaderHash) {
 
 $result = [PSCustomObject]@{
     action = $action
+    asarRelativePath = $normalizedRelativePath
     sourceAsarHeaderSha256 = $sourceHeaderHash
     patchedAsarHeaderSha256 = $patchedHeaderHash
     runtimeExecutablePath = $RuntimeExecutablePath

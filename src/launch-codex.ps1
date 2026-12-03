@@ -10,6 +10,9 @@ $ErrorActionPreference = 'Stop'
 $installRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\CodexRtl'
 $rtlAppDir = Join-Path $installRoot 'app'
 $statePath = Join-Path $installRoot 'patch-state.json'
+$rebuildLogsDir = Join-Path $installRoot 'logs'
+$rebuildLogPath = Join-Path $rebuildLogsDir 'rebuild-latest.log'
+$rebuildErrorPath = Join-Path $rebuildLogsDir 'last-rebuild-error.txt'
 $originalShellTarget = 'shell:AppsFolder\OpenAI.Codex_2p2nqsd0c76g0!App'
 
 function Test-IsAdministrator {
@@ -344,8 +347,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
     Update-PatchStateInstallerPath $State $installerScriptPath
     Stop-CodexDesktopProcesses
 
+    New-Item -ItemType Directory -Force $rebuildLogsDir | Out-Null
+    if (Test-Path -LiteralPath $rebuildErrorPath -PathType Leaf) {
+        Remove-Item -LiteralPath $rebuildErrorPath -Force -ErrorAction SilentlyContinue
+    }
+
     $powershellPath = Join-Path $PSHOME 'powershell.exe'
-    $installerArguments = "-NoProfile -ExecutionPolicy Bypass -File `"$installerScriptPath`""
+    $installerArguments = "-NoProfile -ExecutionPolicy Bypass -File `"$installerScriptPath`" -LogPath `"$rebuildLogPath`""
     $installerStartParameters = @{
         FilePath = $powershellPath
         ArgumentList = $installerArguments
@@ -365,7 +373,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
     }
 
     if ($proc.ExitCode -ne 0) {
-        $message = "Codex RTL rebuild failed with exit code $($proc.ExitCode). The existing RTL copy was left in place."
+        $errorSummary = $null
+        if (Test-Path -LiteralPath $rebuildErrorPath -PathType Leaf) {
+            try {
+                $rawSummary = Get-Content -LiteralPath $rebuildErrorPath -Raw -ErrorAction Stop
+                if ($rawSummary) {
+                    $errorSummary = $rawSummary.Trim()
+                }
+            } catch { }
+        }
+
+        $messageParts = @(
+            "Codex RTL rebuild failed with exit code $($proc.ExitCode)."
+        )
+        if ($errorSummary) {
+            $messageParts += ''
+            $messageParts += $errorSummary
+        } else {
+            $messageParts += ''
+            $messageParts += "Log file: $rebuildLogPath"
+        }
+        $messageParts += ''
+        $messageParts += 'The existing RTL copy was left in place.'
+
+        $message = $messageParts -join "`r`n"
         Show-MessageBox $message 'Codex RTL rebuild failed' 'OK' 'Error' | Out-Null
         return $false
     }

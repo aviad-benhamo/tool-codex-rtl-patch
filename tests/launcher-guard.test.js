@@ -152,10 +152,131 @@ assert.match(installer, /Updating embedded ASAR integrity metadata/);
 assert.match(installer, /sourceAsarHeaderSha256/);
 assert.match(installer, /patchedAsarHeaderSha256/);
 assert.match(installer, /patchedAsarSha256/);
+assert.match(installer, /patchedAsarRelativePath/);
+assert.match(installer, /\$StagingAppDir = Join-Path \$InstallRoot 'app\.staging'/);
+assert.match(installer, /function Promote-StagedRtlCopy/);
+assert.match(installer, /function Resolve-CodexWebviewArchive/);
+assert.match(installer, /\$originalIcon = if \(\$rtlIcon\) \{ \$rtlIcon \}/);
+assert.match(installer, /\[string\]\$LogPath = ''/);
+assert.match(installer, /rebuild-latest\.log/);
+assert.match(installer, /last-rebuild-error\.txt/);
 assert.match(launcher, /src\\update-asar-integrity\.ps1/);
 assert.match(launcher, /src\\register-rtl-package-identity\.ps1/);
+assert.match(launcher, /rebuild-latest\.log/);
+assert.match(launcher, /last-rebuild-error\.txt/);
+assert.match(launcher, /-LogPath/);
 assert.match(launcher, /function Get-RtlShellTarget/);
 assert.match(launcher, /shell:AppsFolder\\\$appUserModelId/);
+
+const webviewResolverStart = installer.indexOf("function Get-AsarHeaderJson");
+const webviewResolverEnd = installer.indexOf(
+  "\nfunction Copy-PatchFile",
+  webviewResolverStart
+);
+assert.notEqual(webviewResolverStart, -1, "Could not locate webview archive resolver");
+assert.notEqual(webviewResolverEnd, -1, "Could not delimit webview archive resolver");
+
+const unpackPreservedStart = installer.indexOf(
+  "function Assert-AsarUnpackedEntriesPreserved"
+);
+const unpackPreservedEnd = installer.indexOf(
+  "\nfunction Patch-Asar",
+  unpackPreservedStart
+);
+assert.notEqual(unpackPreservedStart, -1, "Could not locate unpack assertion");
+assert.notEqual(unpackPreservedEnd, -1, "Could not delimit unpack assertion");
+
+const webviewResolverCode = installer.slice(webviewResolverStart, webviewResolverEnd);
+const unpackPreservedCode = installer.slice(unpackPreservedStart, unpackPreservedEnd);
+
+const webviewResolverTest = `
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+function Write-Warn([string]$Message) { }
+${webviewResolverCode}
+${unpackPreservedCode}
+
+function New-TestAsar([string]$Path, [string]$HeaderJson) {
+    $headerBytes = [System.Text.Encoding]::UTF8.GetBytes($HeaderJson)
+    $paddedLen = [int]([Math]::Ceiling($headerBytes.Length / 4.0) * 4)
+    $headerPickleSize = 8 + $paddedLen
+    $archive = New-Object byte[] (8 + $headerPickleSize)
+    [BitConverter]::GetBytes([uint32]4).CopyTo($archive, 0)
+    [BitConverter]::GetBytes([uint32]$headerPickleSize).CopyTo($archive, 4)
+    [BitConverter]::GetBytes([uint32](4 + $paddedLen)).CopyTo($archive, 8)
+    [BitConverter]::GetBytes([uint32]$headerBytes.Length).CopyTo($archive, 12)
+    [Array]::Copy($headerBytes, 0, $archive, 16, $headerBytes.Length)
+    [System.IO.File]::WriteAllBytes($Path, $archive)
+}
+
+Assert-AsarUnpackedEntriesPreserved @() @()
+
+$root = Join-Path ([System.IO.Path]::GetTempPath()) ('codex-rtl-wv-test-' + [guid]::NewGuid().ToString('N'))
+try {
+    # Case 1: Split app.asar + webview.asar (26.1123+ layout)
+    $app1 = Join-Path $root 'split'
+    $res1 = Join-Path $app1 'resources'
+    New-Item -ItemType Directory -Force $res1 | Out-Null
+    New-TestAsar (Join-Path $res1 'app.asar') '{"files":{"package.json":{"size":10}}}'
+    New-TestAsar (Join-Path $res1 'webview.asar') '{"files":{"webview":{"files":{"index.html":{"size":20}}}}}'
+    $resolved1 = Resolve-CodexWebviewArchive $app1
+    if ($resolved1.RelativePath -ne 'resources\\webview.asar' -or $resolved1.WebviewSubdir -ne 'webview') {
+        throw "Unexpected split resolution: $($resolved1 | ConvertTo-Json -Compress)"
+    }
+
+    # Case 2: Legacy single app.asar layout
+    $app2 = Join-Path $root 'legacy'
+    $res2 = Join-Path $app2 'resources'
+    New-Item -ItemType Directory -Force $res2 | Out-Null
+    New-TestAsar (Join-Path $res2 'app.asar') '{"files":{"webview":{"files":{"index.html":{"size":20}}}}}'
+    $resolved2 = Resolve-CodexWebviewArchive $app2
+    if ($resolved2.RelativePath -ne 'resources\\app.asar' -or $resolved2.WebviewSubdir -ne 'webview') {
+        throw "Unexpected legacy resolution: $($resolved2 | ConvertTo-Json -Compress)"
+    }
+
+    # Case 3: Root index.html layout inside webview.asar
+    $app3 = Join-Path $root 'roothtml'
+    $res3 = Join-Path $app3 'resources'
+    New-Item -ItemType Directory -Force $res3 | Out-Null
+    New-TestAsar (Join-Path $res3 'webview.asar') '{"files":{"index.html":{"size":20}}}'
+    $resolved3 = Resolve-CodexWebviewArchive $app3
+    if ($resolved3.RelativePath -ne 'resources\\webview.asar' -or $resolved3.WebviewSubdir -ne '') {
+        throw "Unexpected root index.html resolution: $($resolved3 | ConvertTo-Json -Compress)"
+    }
+
+    # Case 4: Missing index.html everywhere -> throw
+    $app4 = Join-Path $root 'missing'
+    $res4 = Join-Path $app4 'resources'
+    New-Item -ItemType Directory -Force $res4 | Out-Null
+    New-TestAsar (Join-Path $res4 'app.asar') '{"files":{"package.json":{"size":10}}}'
+    $threw = $false
+    try {
+        Resolve-CodexWebviewArchive $app4 | Out-Null
+    } catch {
+        if ($_.Exception.Message -match 'Could not find webview index\.html') {
+            $threw = $true
+        }
+    }
+    if (-not $threw) {
+        throw 'Expected Resolve-CodexWebviewArchive to throw when index.html is missing.'
+    }
+} finally {
+    if (Test-Path -LiteralPath $root) {
+        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+`;
+
+const webviewResolverResult = childProcess.spawnSync(
+  "powershell.exe",
+  ["-NoProfile", "-Command", "-"],
+  { encoding: "utf8", input: webviewResolverTest }
+);
+assert.equal(
+  webviewResolverResult.status,
+  0,
+  webviewResolverResult.stderr || webviewResolverResult.stdout
+);
 
 assert.doesNotMatch(rtlPatch, /patch-state\.json|installerScriptPath|Get-AppxPackage/);
 

@@ -138,6 +138,31 @@ try {
     ambiguousResult.stderr,
     /Could not safely identify the embedded ASAR integrity hash/
   );
+
+  const appAsarHash = headerHash(JSON.stringify({ files: { app: { size: 3 } } }));
+  fs.writeFileSync(
+    runtime,
+    Buffer.from(
+      `prefix[{"file":"resources\\\\app.asar","alg":"SHA256","value":"${appAsarHash}"},{"file":"resources\\\\webview.asar","alg":"SHA256","value":"${sourceHash}"}]suffix`,
+      "ascii"
+    )
+  );
+  const webviewResult = runUpdater(sourceAsar, patchedAsar, runtime, [
+    "-AsarRelativePath",
+    "resources\\webview.asar",
+  ]);
+  assert.equal(
+    webviewResult.status,
+    0,
+    webviewResult.stderr || webviewResult.stdout
+  );
+  const webviewParsed = JSON.parse(webviewResult.stdout.trim());
+  assert.equal(webviewParsed.action, "Updated");
+  assert.equal(webviewParsed.asarRelativePath, "resources\\webview.asar");
+  const updatedMultiRuntime = fs.readFileSync(runtime, "ascii");
+  assert.match(updatedMultiRuntime, new RegExp(appAsarHash));
+  assert.match(updatedMultiRuntime, new RegExp(patchedHash));
+  assert.doesNotMatch(updatedMultiRuntime, new RegExp(sourceHash));
 } finally {
   fs.rmSync(testRoot, { recursive: true, force: true });
 }

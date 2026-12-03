@@ -6,6 +6,27 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Dynamically resolved the webview renderer ASAR archive (`webview.asar` in
+  Codex Desktop `26.1123+`, falling back to `app.asar` or other archives) and
+  adapted `webview/index.html` script injection for root-relative `/assets/`
+  entries.
+- Generalized embedded Electron ASAR integrity updates to target the resolved
+  archive path (`resources\webview.asar` or `resources\app.asar`) without
+  disturbing other archive hashes.
+- Guarded empty unpacked-entry comparisons when repacking archives with zero
+  unpacked files (such as `webview.asar`).
+- Pointed the `Codex (Original)` desktop shortcut icon to the stable local
+  `CodexRtl` icon path instead of a versioned `WindowsApps` folder that breaks
+  after Store updates.
+- Staged rebuilds in a sibling temporary directory (`app.staging`) and promoted
+  atomically with rollback so failed rebuilds preserve the existing RTL copy.
+
+### Added
+
+- Wrote rebuild transcripts to `%LOCALAPPDATA%\OpenAI\CodexRtl\logs\rebuild-latest.log`
+  and failure summaries to `last-rebuild-error.txt`, surfacing the failing step,
+  error message, and log path in the launcher error dialog.
+
 - Elevated the automatic RTL rebuild after a Codex Desktop update so its
   package-identity registration can complete instead of failing with exit code
   1 when launched from a standard user shortcut.

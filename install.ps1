@@ -11,7 +11,8 @@
 param(
     [switch]$DryRun,
     [switch]$Launch,
-    [switch]$InstallTaskbarShortcutOnly
+    [switch]$InstallTaskbarShortcutOnly,
+    [string]$LogPath = ''
 )
 
 Set-StrictMode -Version Latest
@@ -21,6 +22,10 @@ $PatchVersion = '0.1.0'
 $AsarPackage = '@electron/asar@4.2.0'
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'OpenAI\CodexRtl'
 $TargetAppDir = Join-Path $InstallRoot 'app'
+$StagingAppDir = Join-Path $InstallRoot 'app.staging'
+$BackupAppDir = Join-Path $InstallRoot 'app.previous'
+$LogsDir = Join-Path $InstallRoot 'logs'
+$DefaultLogPath = Join-Path $LogsDir 'rebuild-latest.log'
 $StatePath = Join-Path $InstallRoot 'patch-state.json'
 $DesktopPath = [Environment]::GetFolderPath('Desktop')
 $RtlShortcutPath = Join-Path $DesktopPath 'Codex RTL.lnk'
@@ -45,7 +50,10 @@ $TaskbarActivatorSource = Join-Path $ThisDir 'src\activate-chatgpt.ps1'
 $TaskbarActivatorPath = Join-Path $InstallRoot 'activate-chatgpt.ps1'
 $TaskbarAppUserModelId = 'com.openai.codex'
 
+$script:CurrentStep = 'Initializing'
+
 function Write-Step([string]$Message) {
+    $script:CurrentStep = $Message
     Write-Host "`n==> $Message" -ForegroundColor Cyan
 }
 
@@ -215,8 +223,128 @@ function Remove-TreeBestEffort([string]$Path) {
     }
 }
 
-function Copy-PatchFile([string]$ExtractDir) {
-    $dest = Join-Path $ExtractDir 'webview\assets\codex-rtl-patch.js'
+function Remove-ManagedDirectory([string]$Path, [string]$AllowedParent) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    Assert-UnderPath $Path $AllowedParent
+
+    $fullPath = Resolve-FullPath $Path
+    $longPath = '\\?\' + $fullPath
+
+    try {
+        Remove-Item -LiteralPath $longPath -Recurse -Force -ErrorAction Stop
+        return
+    } catch {
+        Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction Stop
+    }
+}
+
+function Get-AsarHeaderJson([string]$AsarPath) {
+    if (-not (Test-Path -LiteralPath $AsarPath -PathType Leaf)) {
+        throw "ASAR archive was not found: $AsarPath"
+    }
+
+    $stream = [System.IO.File]::OpenRead($AsarPath)
+    try {
+        $sizePickle = New-Object byte[] 8
+        if ($stream.Read($sizePickle, 0, $sizePickle.Length) -ne $sizePickle.Length) {
+            throw "Could not read the ASAR size pickle: $AsarPath"
+        }
+
+        $headerPickleSize = [BitConverter]::ToUInt32($sizePickle, 4)
+        if ($headerPickleSize -lt 8 -or $headerPickleSize -gt ($stream.Length - 8)) {
+            throw "Invalid ASAR header pickle size in: $AsarPath"
+        }
+
+        $headerPickle = New-Object byte[] $headerPickleSize
+        if ($stream.Read($headerPickle, 0, $headerPickle.Length) -ne $headerPickle.Length) {
+            throw "Could not read the ASAR header pickle: $AsarPath"
+        }
+
+        $headerStringSize = [BitConverter]::ToUInt32($headerPickle, 4)
+        if ($headerStringSize -gt ($headerPickle.Length - 8)) {
+            throw "Invalid ASAR header string size in: $AsarPath"
+        }
+
+        $headerJson = [System.Text.Encoding]::UTF8.GetString($headerPickle, 8, $headerStringSize)
+        return ($headerJson | ConvertFrom-Json)
+    } finally {
+        $stream.Dispose()
+    }
+}
+
+function Test-AsarHeaderContainsPath([object]$HeaderNode, [string[]]$Segments) {
+    $current = $HeaderNode
+    foreach ($segment in $Segments) {
+        if (-not $current -or -not ($current.PSObject.Properties.Name -contains 'files')) {
+            return $false
+        }
+        $filesNode = $current.files
+        if (-not $filesNode -or -not ($filesNode.PSObject.Properties.Name -contains $segment)) {
+            return $false
+        }
+        $current = $filesNode.$segment
+    }
+    return ($null -ne $current)
+}
+
+function Resolve-CodexWebviewArchive([string]$AppDir) {
+    $resourcesDir = Join-Path $AppDir 'resources'
+    if (-not (Test-Path -LiteralPath $resourcesDir -PathType Container)) {
+        throw "Codex resources directory was not found: $resourcesDir"
+    }
+
+    $allAsars = @(Get-ChildItem -LiteralPath $resourcesDir -Filter '*.asar' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($allAsars.Count -eq 0) {
+        throw "No ASAR archives were found in: $resourcesDir"
+    }
+
+    $orderedCandidates = @()
+    foreach ($preferredName in @('webview.asar', 'app.asar')) {
+        $match = $allAsars | Where-Object { $_.Name.Equals($preferredName, [System.StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+        if ($match) {
+            $orderedCandidates += $match
+        }
+    }
+    foreach ($candidate in $allAsars) {
+        if ($candidate.Name -notin @('webview.asar', 'app.asar')) {
+            $orderedCandidates += $candidate
+        }
+    }
+
+    $inspected = @()
+    foreach ($candidate in $orderedCandidates) {
+        $inspected += $candidate.Name
+        try {
+            $header = Get-AsarHeaderJson $candidate.FullName
+        } catch {
+            Write-Warn "Skipping unreadable ASAR header '$($candidate.Name)': $($_.Exception.Message)"
+            continue
+        }
+
+        if (Test-AsarHeaderContainsPath $header @('webview', 'index.html')) {
+            return [PSCustomObject]@{
+                RelativePath = "resources\$($candidate.Name)"
+                FullPath = $candidate.FullName
+                WebviewSubdir = 'webview'
+            }
+        }
+
+        if (Test-AsarHeaderContainsPath $header @('index.html')) {
+            return [PSCustomObject]@{
+                RelativePath = "resources\$($candidate.Name)"
+                FullPath = $candidate.FullName
+                WebviewSubdir = ''
+            }
+        }
+    }
+
+    throw "Could not find webview index.html inside any ASAR archive in $resourcesDir (inspected: $($inspected -join ', '))"
+}
+
+function Copy-PatchFile([string]$ExtractDir, [string]$WebviewSubdir = 'webview') {
+    $assetsRelative = if ($WebviewSubdir) { "$WebviewSubdir\assets" } else { 'assets' }
+    $assetsDir = Join-Path $ExtractDir $assetsRelative
+    $dest = Join-Path $assetsDir 'codex-rtl-patch.js'
     Assert-LocalPatchFile
 
     if ($DryRun) {
@@ -224,11 +352,13 @@ function Copy-PatchFile([string]$ExtractDir) {
         return
     }
 
+    New-Item -ItemType Directory -Force $assetsDir | Out-Null
     Copy-Item -LiteralPath $PatchJsSource -Destination $dest -Force
 }
 
-function Patch-IndexHtml([string]$ExtractDir) {
-    $indexPath = Join-Path $ExtractDir 'webview\index.html'
+function Patch-IndexHtml([string]$ExtractDir, [string]$WebviewSubdir = 'webview') {
+    $indexRelative = if ($WebviewSubdir) { "$WebviewSubdir\index.html" } else { 'index.html' }
+    $indexPath = Join-Path $ExtractDir $indexRelative
     if ($DryRun) {
         Write-Host "DRY RUN patch $indexPath"
         return
@@ -240,25 +370,36 @@ function Patch-IndexHtml([string]$ExtractDir) {
 
     $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
     $html = [System.IO.File]::ReadAllText($indexPath)
-    $script = '    <script type="module" crossorigin src="./assets/codex-rtl-patch.js"></script>'
+    $usesRootAssets = $html -match 'src="/assets/'
+    $script = if ($usesRootAssets) {
+        '    <script type="module" src="/assets/codex-rtl-patch.js"></script>'
+    } else {
+        '    <script type="module" crossorigin src="./assets/codex-rtl-patch.js"></script>'
+    }
 
     if ($html -match 'codex-rtl-patch\.js') {
-        Write-Ok 'webview/index.html already references codex-rtl-patch.js'
+        Write-Ok "$indexRelative already references codex-rtl-patch.js"
         return
     }
 
     $mainScriptPattern = '    <script type="module" crossorigin src="./assets/index-[^"]+\.js"></script>'
+    $moduleAssetScriptPattern = '<script type="module"[^>]*\bsrc="(?:\./|/)assets/[^"]+\.js"[^>]*></script>'
     if ($html -match $mainScriptPattern) {
         $regex = New-Object System.Text.RegularExpressions.Regex -ArgumentList $mainScriptPattern
         $html = $regex.Replace($html, $script + "`r`n" + '$0', 1)
+    } elseif ($html -match $moduleAssetScriptPattern) {
+        $regex = New-Object System.Text.RegularExpressions.Regex -ArgumentList $moduleAssetScriptPattern
+        $html = $regex.Replace($html, $script + "`r`n" + '$0', 1)
     } elseif ($html -match '</head>') {
         $html = $html -replace '</head>', ($script + "`r`n</head>")
+    } elseif ($html -match '</body>') {
+        $html = $html -replace '</body>', ($script + "`r`n</body>")
     } else {
-        throw 'Could not find a safe insertion point in webview/index.html'
+        throw "Could not find a safe insertion point in $indexRelative"
     }
 
     [System.IO.File]::WriteAllText($indexPath, $html, $utf8NoBom)
-    Write-Ok 'Patched webview/index.html'
+    Write-Ok "Patched $indexRelative"
 }
 
 function Get-AsarUnpackedEntries([string]$AsarPath, [string]$Npx) {
@@ -353,6 +494,10 @@ function Assert-AsarUnpackedEntriesPreserved(
     [string[]]$Expected,
     [string[]]$Actual
 ) {
+    if ($Expected.Count -eq 0 -and $Actual.Count -eq 0) {
+        return
+    }
+
     $difference = @(Compare-Object -ReferenceObject @($Expected) -DifferenceObject @($Actual))
     if ($difference.Count -gt 0) {
         $summary = ($difference | ForEach-Object { "$($_.SideIndicator) $($_.InputObject)" }) -join '; '
@@ -360,10 +505,12 @@ function Assert-AsarUnpackedEntriesPreserved(
     }
 }
 
-function Patch-Asar([string]$AppDir, [string]$Npx) {
-    $asarPath = Join-Path $AppDir 'resources\app.asar'
+function Patch-Asar([string]$AppDir, [string]$Npx, [object]$WebviewArchive) {
+    $asarRelativePath = [string]$WebviewArchive.RelativePath
+    $asarPath = Join-Path $AppDir $asarRelativePath
+    $webviewSubdir = [string]$WebviewArchive.WebviewSubdir
     if ((-not $DryRun) -and (-not (Test-Path -LiteralPath $asarPath))) {
-        throw "app.asar was not found in target app: $asarPath"
+        throw "Target ASAR archive was not found in target app: $asarPath"
     }
 
     $originalUnpackedEntries = @()
@@ -379,19 +526,19 @@ function Patch-Asar([string]$AppDir, [string]$Npx) {
             New-Item -ItemType Directory -Force $tempRoot | Out-Null
         }
 
-        Write-Step 'Extracting copied app.asar'
+        Write-Step "Extracting copied $asarRelativePath"
         if ($DryRun) {
             Write-Host "DRY RUN $Npx --yes $AsarPackage extract `"$asarPath`" `"$tempRoot`""
         } else {
             & $Npx --yes $AsarPackage extract $asarPath $tempRoot
-            if ($LASTEXITCODE -ne 0) { throw 'asar extract failed' }
+            if ($LASTEXITCODE -ne 0) { throw "asar extract failed for $asarRelativePath" }
         }
 
         Write-Step 'Injecting RTL assets'
-        Copy-PatchFile $tempRoot
-        Patch-IndexHtml $tempRoot
+        Copy-PatchFile $tempRoot $webviewSubdir
+        Patch-IndexHtml $tempRoot $webviewSubdir
 
-        Write-Step 'Packing patched app.asar'
+        Write-Step "Packing patched $asarRelativePath"
         if ($DryRun) {
             Write-Host "DRY RUN $Npx --yes $AsarPackage pack [preserving official unpack metadata] `"$tempRoot`" `"$asarPath`""
         } else {
@@ -406,7 +553,7 @@ function Patch-Asar([string]$AppDir, [string]$Npx) {
             $packArguments += @($tempRoot, $asarPath)
 
             & $Npx @packArguments
-            if ($LASTEXITCODE -ne 0) { throw 'asar pack failed' }
+            if ($LASTEXITCODE -ne 0) { throw "asar pack failed for $asarRelativePath" }
 
             $patchedUnpackedEntries = @(Get-AsarUnpackedEntries $asarPath $Npx)
             Assert-AsarUnpackedEntriesPreserved $originalUnpackedEntries $patchedUnpackedEntries
@@ -599,7 +746,7 @@ function New-CodexShortcuts(
     [string]$RtlAppUserModelId
 ) {
     $rtlIcon = if ($IconRelativePath) { Join-Path $RtlAppDir $IconRelativePath } else { $null }
-    $originalIcon = if ($IconRelativePath) { Join-Path $OriginalAppDir $IconRelativePath } else { $null }
+    $originalIcon = if ($rtlIcon) { $rtlIcon } elseif ($IconRelativePath) { Join-Path $OriginalAppDir $IconRelativePath } else { $null }
     $launcherBaseArguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LauncherScriptPath`""
 
     New-WindowsShortcut `
@@ -651,6 +798,7 @@ function Remove-LegacyShortcuts {
 function Save-State(
     [object]$Package,
     [string]$SourceAppDir,
+    [object]$WebviewArchive,
     [object]$AsarIntegrityResult,
     [object]$PackageIdentityResult
 ) {
@@ -665,6 +813,7 @@ function Save-State(
             }
         } catch { }
     }
+    $patchedAsarRelativePath = [string]$WebviewArchive.RelativePath
     $state = [ordered]@{
         patchVersion = $PatchVersion
         installedAt = (Get-Date).ToString('o')
@@ -676,10 +825,11 @@ function Save-State(
         installerScriptPath = $ScriptPath
         repositoryDir = $ThisDir
         lastSelectedVariant = $lastSelectedVariant
+        patchedAsarRelativePath = $patchedAsarRelativePath
         asarIntegrityAction = [string]$AsarIntegrityResult.action
         sourceAsarHeaderSha256 = [string]$AsarIntegrityResult.sourceAsarHeaderSha256
         patchedAsarHeaderSha256 = [string]$AsarIntegrityResult.patchedAsarHeaderSha256
-        patchedAsarSha256 = (Get-FileHash -LiteralPath (Join-Path $TargetAppDir 'resources\app.asar') -Algorithm SHA256).Hash
+        patchedAsarSha256 = (Get-FileHash -LiteralPath (Join-Path $TargetAppDir $patchedAsarRelativePath) -Algorithm SHA256).Hash
         rtlIdentityPackageName = [string]$PackageIdentityResult.packageName
         rtlIdentityPackageFullName = [string]$PackageIdentityResult.packageFullName
         rtlIdentityPackageFamilyName = [string]$PackageIdentityResult.packageFamilyName
@@ -691,103 +841,204 @@ function Save-State(
     [System.IO.File]::WriteAllText($StatePath, $json + "`n", $utf8NoBom)
 }
 
-Write-Step 'Checking local patch file'
-Assert-LocalPatchFile
-Write-Ok "Using local patch: $PatchJsSource"
-Assert-LocalAsarIntegrityUpdater
-Write-Ok "Using ASAR integrity updater: $AsarIntegrityUpdaterSource"
-Assert-LocalPackageIdentityRegistrar
-Write-Ok "Using package identity registrar: $PackageIdentityRegistrarSource"
-Assert-LocalLauncherScript
-Write-Ok "Using local launcher script: $LauncherScriptSource"
-Assert-LocalTaskbarActivator
-Write-Ok "Using local taskbar activator: $TaskbarActivatorSource"
+function Promote-StagedRtlCopy([string]$StagingDir, [string]$TargetDir, [string]$BackupDir) {
+    Assert-UnderPath $StagingDir $InstallRoot
+    Assert-UnderPath $TargetDir $InstallRoot
+    Assert-UnderPath $BackupDir $InstallRoot
 
-if (-not $DryRun -and -not $InstallTaskbarShortcutOnly -and -not (Test-IsAdministrator)) {
-    throw 'Administrator rights are required to install Codex RTL package identity. Open PowerShell as Administrator and rerun this command.'
+    if (Test-Path -LiteralPath $BackupDir) {
+        Remove-ManagedDirectory $BackupDir $InstallRoot
+    }
+
+    $movedPrevious = $false
+    try {
+        if (Test-Path -LiteralPath $TargetDir) {
+            Move-Item -LiteralPath $TargetDir -Destination $BackupDir -Force -ErrorAction Stop
+            $movedPrevious = $true
+        }
+        Move-Item -LiteralPath $StagingDir -Destination $TargetDir -Force -ErrorAction Stop
+    } catch {
+        if ($movedPrevious -and (Test-Path -LiteralPath $BackupDir) -and (-not (Test-Path -LiteralPath $TargetDir))) {
+            try {
+                Move-Item -LiteralPath $BackupDir -Destination $TargetDir -Force -ErrorAction Stop
+            } catch {
+                Write-Warn "Failed to restore previous RTL copy from $BackupDir : $($_.Exception.Message)"
+            }
+        }
+        throw
+    }
+
+    if (Test-Path -LiteralPath $BackupDir) {
+        try {
+            Remove-ManagedDirectory $BackupDir $InstallRoot
+        } catch {
+            Write-Warn "Could not remove backup directory $BackupDir : $($_.Exception.Message)"
+        }
+    }
 }
 
-Write-Step 'Finding installed Codex'
-$pkg = Get-CodexPackage
-$sourceAppDir = Join-Path $pkg.InstallLocation 'app'
-$sourceAsar = Join-Path $sourceAppDir 'resources\app.asar'
-if (-not (Test-Path -LiteralPath $sourceAsar)) {
-    throw "Installed Codex app.asar was not found: $sourceAsar"
-}
-$sourceRuntime = Resolve-CodexRuntimeExecutable $sourceAppDir
-$runtimeExecutableName = Split-Path -Leaf $sourceRuntime
-$runtimeIconRelativePath = Resolve-CodexRuntimeIconRelativePath $sourceAppDir
-Write-Ok "Found Codex $($pkg.Version)"
-Write-Host "Source: $sourceAppDir"
-Write-Host "Runtime: $runtimeExecutableName"
+$activeLogPath = if ($LogPath) { $LogPath } else { $DefaultLogPath }
+$activeLogsDir = Split-Path -Parent $activeLogPath
+$LastRebuildErrorPath = Join-Path $activeLogsDir 'last-rebuild-error.txt'
+$transcriptStarted = $false
 
-Assert-UnderPath $TargetAppDir $InstallRoot
-if ($InstallTaskbarShortcutOnly) {
-    Write-Step 'Installing ChatGPT taskbar shortcut only'
-    Install-TaskbarActivator
-    New-ChatGptShortcut $TargetAppDir $sourceAppDir $runtimeExecutableName $runtimeIconRelativePath (Get-InstalledRtlAppUserModelId)
+try {
+    if (-not $DryRun) {
+        New-Item -ItemType Directory -Force $activeLogsDir | Out-Null
+        if (Test-Path -LiteralPath $LastRebuildErrorPath -PathType Leaf) {
+            Remove-Item -LiteralPath $LastRebuildErrorPath -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Start-Transcript -Path $activeLogPath -Force | Out-Null
+            $transcriptStarted = $true
+        } catch {
+            Write-Warn "Could not start transcript at ${activeLogPath}: $($_.Exception.Message)"
+        }
+    }
+
+    Write-Step 'Checking local patch file'
+    Assert-LocalPatchFile
+    Write-Ok "Using local patch: $PatchJsSource"
+    Assert-LocalAsarIntegrityUpdater
+    Write-Ok "Using ASAR integrity updater: $AsarIntegrityUpdaterSource"
+    Assert-LocalPackageIdentityRegistrar
+    Write-Ok "Using package identity registrar: $PackageIdentityRegistrarSource"
+    Assert-LocalLauncherScript
+    Write-Ok "Using local launcher script: $LauncherScriptSource"
+    Assert-LocalTaskbarActivator
+    Write-Ok "Using local taskbar activator: $TaskbarActivatorSource"
+
+    if (-not $DryRun -and -not $InstallTaskbarShortcutOnly -and -not (Test-IsAdministrator)) {
+        throw 'Administrator rights are required to install Codex RTL package identity. Open PowerShell as Administrator and rerun this command.'
+    }
+
+    Write-Step 'Finding installed Codex'
+    $pkg = Get-CodexPackage
+    $sourceAppDir = Join-Path $pkg.InstallLocation 'app'
+    $sourceWebviewArchive = Resolve-CodexWebviewArchive $sourceAppDir
+    $sourceRuntime = Resolve-CodexRuntimeExecutable $sourceAppDir
+    $runtimeExecutableName = Split-Path -Leaf $sourceRuntime
+    $runtimeIconRelativePath = Resolve-CodexRuntimeIconRelativePath $sourceAppDir
+    Write-Ok "Found Codex $($pkg.Version)"
+    Write-Host "Source: $sourceAppDir"
+    Write-Host "Runtime: $runtimeExecutableName"
+    Write-Host "Webview ASAR: $($sourceWebviewArchive.RelativePath) (subdir: '$($sourceWebviewArchive.WebviewSubdir)')"
+
+    Assert-UnderPath $TargetAppDir $InstallRoot
+    Assert-UnderPath $StagingAppDir $InstallRoot
+    Assert-UnderPath $BackupAppDir $InstallRoot
+
+    if ($InstallTaskbarShortcutOnly) {
+        Write-Step 'Installing ChatGPT taskbar shortcut only'
+        Install-TaskbarActivator
+        New-ChatGptShortcut $TargetAppDir $sourceAppDir $runtimeExecutableName $runtimeIconRelativePath (Get-InstalledRtlAppUserModelId)
+        if ($DryRun) {
+            Write-Ok 'Taskbar shortcut dry run completed. No files were changed.'
+        } else {
+            Write-Ok 'ChatGPT taskbar shortcut is installed.'
+        }
+        return
+    }
+
+    Write-Step 'Checking tools'
+    $npx = Get-NpxCommand
+    Write-Ok "Using npx: $npx"
+
+    $workAppDir = if ($DryRun) { $TargetAppDir } else { $StagingAppDir }
+    if (-not $DryRun -and (Test-Path -LiteralPath $StagingAppDir)) {
+        Remove-ManagedDirectory $StagingAppDir $InstallRoot
+    }
+
+    Write-Step 'Copying Codex to a local patchable folder'
+    Write-Host "Target: $workAppDir"
+    Invoke-RobocopyMirror $sourceAppDir $workAppDir
+
+    Patch-Asar $workAppDir $npx $sourceWebviewArchive
+    $stagingRuntime = Resolve-CodexRuntimeExecutable $workAppDir
+    Write-Step 'Updating embedded ASAR integrity metadata'
     if ($DryRun) {
-        Write-Ok 'Taskbar shortcut dry run completed. No files were changed.'
+        Write-Host "DRY RUN update embedded ASAR integrity metadata in `"$stagingRuntime`" for `"$($sourceWebviewArchive.RelativePath)`""
+        $asarIntegrityResult = [PSCustomObject]@{
+            action = 'WouldInspect'
+            asarRelativePath = $sourceWebviewArchive.RelativePath
+            sourceAsarHeaderSha256 = ''
+            patchedAsarHeaderSha256 = ''
+        }
     } else {
-        Write-Ok 'ChatGPT taskbar shortcut is installed.'
+        $asarIntegrityResult = & $AsarIntegrityUpdaterSource `
+            -SourceAsarPath $sourceWebviewArchive.FullPath `
+            -PatchedAsarPath (Join-Path $workAppDir $sourceWebviewArchive.RelativePath) `
+            -RuntimeExecutablePath $stagingRuntime `
+            -AsarRelativePath $sourceWebviewArchive.RelativePath
+        Write-Ok "Embedded ASAR integrity action: $($asarIntegrityResult.action) ($($sourceWebviewArchive.RelativePath))"
+
+        Write-Step 'Promoting staged RTL copy'
+        Promote-StagedRtlCopy $StagingAppDir $TargetAppDir $BackupAppDir
     }
-    return
-}
 
-Write-Step 'Checking tools'
-$npx = Get-NpxCommand
-Write-Ok "Using npx: $npx"
-
-Write-Step 'Copying Codex to a local patchable folder'
-Write-Host "Target: $TargetAppDir"
-Invoke-RobocopyMirror $sourceAppDir $TargetAppDir
-
-Patch-Asar $TargetAppDir $npx
-$targetRuntime = Resolve-CodexRuntimeExecutable $TargetAppDir
-Write-Step 'Updating embedded ASAR integrity metadata'
-if ($DryRun) {
-    Write-Host "DRY RUN update embedded ASAR integrity metadata in `"$targetRuntime`""
-    $asarIntegrityResult = [PSCustomObject]@{
-        action = 'WouldInspect'
-        sourceAsarHeaderSha256 = ''
-        patchedAsarHeaderSha256 = ''
+    $targetRuntime = Resolve-CodexRuntimeExecutable $TargetAppDir
+    Write-Step 'Registering local package identity'
+    if ($DryRun) {
+        $packageIdentityResult = & $PackageIdentityRegistrarSource `
+            -AppDirectory $TargetAppDir `
+            -StateDirectory $InstallRoot `
+            -DryRun
+        Write-Ok "Package identity tools: $($packageIdentityResult.makeAppxPath); $($packageIdentityResult.signToolPath)"
+    } else {
+        $packageIdentityResult = & $PackageIdentityRegistrarSource `
+            -AppDirectory $TargetAppDir `
+            -StateDirectory $InstallRoot
+        Write-Ok "Registered package identity: $($packageIdentityResult.appUserModelId)"
     }
-} else {
-    $asarIntegrityResult = & $AsarIntegrityUpdaterSource `
-        -SourceAsarPath $sourceAsar `
-        -PatchedAsarPath (Join-Path $TargetAppDir 'resources\app.asar') `
-        -RuntimeExecutablePath $targetRuntime
-    Write-Ok "Embedded ASAR integrity action: $($asarIntegrityResult.action)"
-}
-Write-Step 'Registering local package identity'
-if ($DryRun) {
-    $packageIdentityResult = & $PackageIdentityRegistrarSource `
-        -AppDirectory $TargetAppDir `
-        -StateDirectory $InstallRoot `
-        -DryRun
-    Write-Ok "Package identity tools: $($packageIdentityResult.makeAppxPath); $($packageIdentityResult.signToolPath)"
-} else {
-    $packageIdentityResult = & $PackageIdentityRegistrarSource `
-        -AppDirectory $TargetAppDir `
-        -StateDirectory $InstallRoot
-    Write-Ok "Registered package identity: $($packageIdentityResult.appUserModelId)"
-}
-Install-LauncherScript
-Install-TaskbarActivator
-$shortcutAppUserModelId = if ($DryRun) { $TaskbarAppUserModelId } else { $packageIdentityResult.appUserModelId }
-New-CodexShortcuts $TargetAppDir $sourceAppDir $runtimeExecutableName $runtimeIconRelativePath $shortcutAppUserModelId
-Remove-LegacyShortcuts
-Save-State $pkg $sourceAppDir $asarIntegrityResult $packageIdentityResult
+    Install-LauncherScript
+    Install-TaskbarActivator
+    $shortcutAppUserModelId = if ($DryRun) { $TaskbarAppUserModelId } else { $packageIdentityResult.appUserModelId }
+    New-CodexShortcuts $TargetAppDir $sourceAppDir $runtimeExecutableName $runtimeIconRelativePath $shortcutAppUserModelId
+    Remove-LegacyShortcuts
+    Save-State $pkg $sourceAppDir $sourceWebviewArchive $asarIntegrityResult $packageIdentityResult
 
-Write-Step 'Done'
-if ($DryRun) {
-    Write-Ok 'Dry run completed. No files were changed.'
-} else {
-    Write-Ok 'Codex RTL is installed.'
-    Write-Host 'Desktop shortcuts: Codex RTL, Codex (Original), and ChatGPT'
-    Write-Host 'Both shortcuts preserve unknown Codex processes and only stop recognized Desktop app processes.'
-}
+    Write-Step 'Done'
+    if ($DryRun) {
+        Write-Ok 'Dry run completed. No files were changed.'
+    } else {
+        Write-Ok 'Codex RTL is installed.'
+        Write-Host 'Desktop shortcuts: Codex RTL, Codex (Original), and ChatGPT'
+        Write-Host 'Both shortcuts preserve unknown Codex processes and only stop recognized Desktop app processes.'
+    }
 
-if ($Launch -and -not $DryRun) {
-    Start-Process -FilePath $ExplorerPath -ArgumentList "shell:AppsFolder\$($packageIdentityResult.appUserModelId)"
+    if ($Launch -and -not $DryRun) {
+        Start-Process -FilePath $ExplorerPath -ArgumentList "shell:AppsFolder\$($packageIdentityResult.appUserModelId)"
+    }
+} catch {
+    if (-not $DryRun) {
+        if (Test-Path -LiteralPath $StagingAppDir) {
+            try {
+                Remove-ManagedDirectory $StagingAppDir $InstallRoot
+            } catch {
+                Write-Warn "Could not clean up staging directory $StagingAppDir : $($_.Exception.Message)"
+            }
+        }
+        try {
+            New-Item -ItemType Directory -Force $activeLogsDir | Out-Null
+            $errorLines = @(
+                "Timestamp: $((Get-Date).ToString('o'))"
+                "Step: $script:CurrentStep"
+                "Error: $($_.Exception.Message)"
+                "Log: $activeLogPath"
+            )
+            $utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
+            [System.IO.File]::WriteAllText($LastRebuildErrorPath, ($errorLines -join [Environment]::NewLine) + "`n", $utf8NoBom)
+        } catch {
+            Write-Warn "Could not write rebuild error summary: $($_.Exception.Message)"
+        }
+        Write-Host "`nERROR [$script:CurrentStep]: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host ($_ | Format-List * -Force | Out-String)
+    }
+    throw
+} finally {
+    if ($transcriptStarted) {
+        try {
+            Stop-Transcript | Out-Null
+        } catch { }
+    }
 }
