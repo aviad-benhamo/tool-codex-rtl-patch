@@ -1,16 +1,31 @@
+# Layer 3 local AI & workstation files
+.agents/
+.codex/
+.gemini/
+*.local.md
+AUDIT_REPORT.md
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
 # Local installs and copied app bundles
 CodexRtl/
 app/
 *.asar
-*.bak
 
-# Logs and temp output
+# Dependencies, logs, and temp output
+node_modules/
 *.log
+logs/
 *.tmp
+*.bak
+*.swp
 tmp/
 temp/
 
-# OS/editor noise
+# OS & editor noise
 .DS_Store
 Thumbs.db
 .vscode/

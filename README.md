@@ -212,7 +212,6 @@ and Codex RTL.
 |   |-- BROWSER-USE-COMPATIBILITY-INVESTIGATION.md
 |   |-- RECOVERY.md
 |   `-- WEEKLY-MAINTENANCE.md
-|-- CHANGELOG.md
 |-- ROADMAP.md
 |-- SECURITY.md
 |-- LICENSE
@@ -297,7 +296,7 @@ See [ROADMAP.md](ROADMAP.md).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md).
+See [GitHub Releases](https://github.com/aviad-benhamo/tool-codex-rtl-patch/releases).
 
 ## License
 

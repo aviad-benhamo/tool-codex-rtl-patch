@@ -1,0 +1,71 @@
+#!/usr/bin/env sh
+# GRS v2.0 pre-push hook: block direct push to main + run ci:local with Smart-Skip.
+set -eu
+
+zero_sha="0000000000000000000000000000000000000000"
+has_updates=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  if [ "$remote_ref" = "refs/heads/main" ]; then
+    echo "[GRS] Direct push to 'main' is blocked. Push an 'issue-<N>-<slug>' branch and open a PR." >&2
+    exit 1
+  fi
+  if [ "$local_sha" != "$zero_sha" ]; then
+    has_updates=1
+  fi
+done
+
+# Skip verification when only deleting remote refs
+if [ "$has_updates" -eq 0 ]; then
+  exit 0
+fi
+
+current_branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [ "$current_branch" = "main" ]; then
+  echo "[GRS] Direct push from 'main' is blocked. Use an 'issue-<N>-<slug>' branch." >&2
+  exit 1
+fi
+
+git_dir="$(git rev-parse --git-dir)"
+stamp_file="$git_dir/.grs-verified-head"
+head_sha="$(git rev-parse HEAD)"
+
+is_clean=0
+if git diff --quiet && git diff --cached --quiet; then
+  is_clean=1
+fi
+
+if [ "$is_clean" -eq 1 ] && [ -f "$stamp_file" ]; then
+  verified_sha="$(tr -d '\r\n ' < "$stamp_file")"
+  if [ "$verified_sha" = "$head_sha" ]; then
+    short_sha="$(git rev-parse --short HEAD)"
+    echo "[GRS] Smart-Skip: clean HEAD $short_sha already verified."
+    exit 0
+  fi
+fi
+
+ran_gate=0
+if [ -f "package.json" ] && grep -Eq '"ci:local"[[:space:]]*:' package.json; then
+  echo "[GRS] Running local gate: npm run ci:local"
+  npm run ci:local
+  ran_gate=1
+elif [ -f "tools/verify.ps1" ]; then
+  echo "[GRS] Running local gate: tools/verify.ps1"
+  if command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -File tools/verify.ps1
+  else
+    powershell -ExecutionPolicy Bypass -NoProfile -File tools/verify.ps1
+  fi
+  ran_gate=1
+elif [ -f "tools/validate-grs.ps1" ]; then
+  echo "[GRS] Running local gate: tools/validate-grs.ps1"
+  pwsh -NoProfile -File tools/validate-grs.ps1
+  ran_gate=1
+else
+  echo "[GRS] Warning: No local verification gate detected (add 'ci:local' in package.json or tools/verify.ps1)." >&2
+  exit 0
+fi
+
+if [ "$ran_gate" -eq 1 ] && git diff --quiet && git diff --cached --quiet; then
+  printf '%s\n' "$head_sha" > "$stamp_file"
+fi
