@@ -1,0 +1,22 @@
+[
+  {
+    "name": "Area: UI/UX",
+    "color": "5319e7",
+    "description": "Layout, styling, RTL/accessibility, and UX."
+  },
+  {
+    "name": "Area: Scripts",
+    "color": "c2e0c6",
+    "description": "CLI utilities, Git hooks, and automation scripts."
+  },
+  {
+    "name": "Area: Docs",
+    "color": "0075ca",
+    "description": "README, agent contracts, and documentation."
+  },
+  {
+    "name": "Area: Testing",
+    "color": "bfdadc",
+    "description": "Unit, integration, smoke, and E2E verification."
+  }
+]
