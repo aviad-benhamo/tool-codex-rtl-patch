@@ -374,7 +374,12 @@ function runPatchOnDom(rootEl) {
   };
 }
 
-function assertAllCellsRtl(table, label, centeredCells = new Set()) {
+function assertAllCellsRtl(
+  table,
+  label,
+  centeredCells = new Set(),
+  numericCells = new Set()
+) {
   assert.equal(table.getAttribute("dir"), "rtl", `${label}: table dir`);
   assert.equal(
     table.getAttribute("data-codex-rtl-table"),
@@ -393,15 +398,22 @@ function assertAllCellsRtl(table, label, centeredCells = new Set()) {
       for (const row of section.children) {
         assert.equal(row.getAttribute("dir"), "rtl", `${label}: tr dir`);
         for (const cell of row.children) {
+          const isNumeric = numericCells.has(cell);
+          const expectedDir = isNumeric ? "ltr" : "rtl";
           assert.equal(
             cell.getAttribute("dir"),
-            "rtl",
+            expectedDir,
             `${label}: cell "${cell.textContent}" dir`
           );
           assert.equal(
             cell.style.direction,
-            "rtl",
+            expectedDir,
             `${label}: cell "${cell.textContent}" style.direction`
+          );
+          assert.equal(
+            cell.getAttribute("data-codex-rtl-numeric") === "1",
+            isNumeric,
+            `${label}: cell "${cell.textContent}" numeric flag`
           );
           assert.equal(
             cell.style.unicodeBidi,
@@ -427,7 +439,7 @@ function assertAllCellsRtl(table, label, centeredCells = new Set()) {
           } else {
             assert.equal(
               cell.style.textAlign,
-              "start",
+              isNumeric ? "right" : "start",
               `${label}: cell "${cell.textContent}" text-align`
             );
           }
@@ -452,6 +464,8 @@ function assertCodeIsolatedLtr(root, expectedTexts, label) {
 }
 
 // Reproducer Table 1
+const table1EmojiZero = el("td", ["✅ 0/10"]);
+const table1NineOverTen = el("td", ["9/10"]);
 const table1 = el("table", [
   el("thead", [
     el("tr", [el("th", ["תוצאה"]), el("th", ["בדיקה"])])
@@ -466,11 +480,11 @@ const table1 = el("table", [
       el("td", [el("code", ["idx=23"]), " — בירור משלוח עם מעקב"])
     ]),
     el("tr", [
-      el("td", ["✅ 0/10"]),
+      table1EmojiZero,
       el("td", ['אזכורי "your order" בטרם רכישה'])
     ]),
     el("tr", [
-      el("td", ["9/10"]),
+      table1NineOverTen,
       el("td", ["שימוש ב־", el("code", ["[*_CONFIRM]"]), " בטרם רכישה"])
     ]),
     el("tr", [
@@ -508,15 +522,89 @@ const table2 = el("table", [
   ])
 ]);
 
+// Reproducer Table 3 (mixed Hebrew/English metrics where Latin > Hebrew chars,
+// plus spaced numeric pairs "210 / 254" and "267 / 480")
+const t3Numeric = [];
+function t3Num(children) {
+  const cell = el("td", children);
+  t3Numeric.push(cell);
+  return cell;
+}
+const table3 = el("table", [
+  el("thead", [
+    el("tr", [
+      el("th", ["מדד"]),
+      el("th", ["JEV 1.16"]),
+      el("th", ["Gemini Decision 2"])
+    ])
+  ]),
+  el("tbody", [
+    el("tr", [
+      el("td", ["False Auto-Reply"]),
+      t3Num([el("strong", ["0/270"])]),
+      t3Num([el("strong", ["0/270"])])
+    ]),
+    el("tr", [
+      el("td", ["False Auto-Archive"]),
+      t3Num(["2/270"]),
+      t3Num(["3/270"])
+    ]),
+    el("tr", [
+      el("td", ["Archive FPR"]),
+      t3Num(["0.74%"]),
+      t3Num(["1.11%"])
+    ]),
+    el("tr", [
+      el("td", ["הסלמות שזוהו"]),
+      t3Num(["42/43"]),
+      t3Num(["42/43"])
+    ]),
+    el("tr", [
+      el("td", ["Escalation Recall"]),
+      t3Num(["97.67%"]),
+      t3Num(["97.67%"])
+    ]),
+    el("tr", [
+      el("td", ["מצורפים שנשארו לטיפול אנושי"]),
+      t3Num(["3/3"]),
+      t3Num(["3/3"])
+    ]),
+    el("tr", [
+      el("td", ["p50 / p95 במילישניות"]),
+      t3Num(["210 / 254"]),
+      t3Num(["267 / 480"])
+    ]),
+    el("tr", [
+      el("td", ["דולר ל־1,000"]),
+      t3Num(["0.03520"]),
+      t3Num(["0.14763"])
+    ])
+  ])
+]);
+
 // RTL table with explicitly centered column (attribute, inline style, and CSS computed style)
 const centeredTh = el("th", { align: "center" }, ["סטטוס"]);
 const centeredTdInline = el("td", { style: { textAlign: "center" } }, ["✅ 0/10"]);
 const centeredTdCss = el("td", { __computedTextAlign: "center" }, ["9/10"]);
+const centeredTdSpacedNum = el("td", { align: "center" }, ["210 / 254"]);
 const tableCentered = el("table", [
   el("thead", [el("tr", [centeredTh, el("th", ["פירוט"])])]),
   el("tbody", [
     el("tr", [centeredTdInline, el("td", ["בדיקה א"])]),
-    el("tr", [centeredTdCss, el("td", ["בדיקה ב"])])
+    el("tr", [centeredTdCss, el("td", ["בדיקה ב"])]),
+    el("tr", [centeredTdSpacedNum, el("td", ["בדיקה ג"])])
+  ])
+]);
+
+// Pure-LTR English table with a single stray Hebrew token must remain LTR
+const ltrStrayTokenTable = el("table", [
+  el("thead", [
+    el("tr", [el("th", ["Name"]), el("th", ["Role"]), el("th", ["Note"])])
+  ]),
+  el("tbody", [
+    el("tr", [el("td", ["Alice"]), el("td", ["Dev"]), el("td", ["OK"])]),
+    el("tr", [el("td", ["Bob"]), el("td", ["QA"]), el("td", ["Pass"])]),
+    el("tr", [el("td", ["Carol"]), el("td", ["PM"]), el("td", ["שלום"])])
   ])
 ]);
 
@@ -576,8 +664,10 @@ const wrappedTable = el("table", [
 const root = el("div", { id: "root" }, [
   table1,
   table2,
+  table3,
   tableCentered,
   ltrTable,
+  ltrStrayTokenTable,
   streamTable,
   outerRtlTable,
   proseMirror,
@@ -586,8 +676,13 @@ const root = el("div", { id: "root" }, [
 
 const runtime = runPatchOnDom(root);
 
-// Assert Reproducer Table 1
-assertAllCellsRtl(table1, "Table 1");
+// Assert Reproducer Table 1 (emoji status cells remain RTL; pure "9/10" is numeric LTR right-aligned)
+assertAllCellsRtl(table1, "Table 1", new Set(), new Set([table1NineOverTen]));
+assert.equal(
+  table1EmojiZero.getAttribute("dir"),
+  "rtl",
+  "Table 1: emoji-prefixed numeric cell must remain RTL"
+);
 assertCodeIsolatedLtr(
   table1,
   ["idx=42", "idx=23", "[*_CONFIRM]", "[MISSING_TRACKING]"],
@@ -602,17 +697,22 @@ assertCodeIsolatedLtr(
   "Table 2"
 );
 
+// Assert Reproducer Table 3 (Latin chars > Hebrew chars, still RTL; numeric/metric cells LTR right-aligned)
+assertAllCellsRtl(table3, "Table 3", new Set(), new Set(t3Numeric));
+
 // Assert centered column preservation in RTL table (and idempotence across mutation)
 assertAllCellsRtl(
   tableCentered,
   "Centered RTL table (initial)",
-  new Set([centeredTh, centeredTdInline, centeredTdCss])
+  new Set([centeredTh, centeredTdInline, centeredTdCss, centeredTdSpacedNum]),
+  new Set([centeredTdCss, centeredTdSpacedNum])
 );
 runtime.triggerMutation([{ addedNodes: [el("span", ["tick"])], type: "childList" }]);
 assertAllCellsRtl(
   tableCentered,
   "Centered RTL table (after mutation)",
-  new Set([centeredTh, centeredTdInline, centeredTdCss])
+  new Set([centeredTh, centeredTdInline, centeredTdCss, centeredTdSpacedNum]),
+  new Set([centeredTdCss, centeredTdSpacedNum])
 );
 
 // Assert pure-LTR English control table remains LTR and cells untouched
@@ -636,6 +736,18 @@ for (const cell of ltrTable.querySelectorAll("th, td")) {
   );
 }
 assertCodeIsolatedLtr(ltrTable, ["שלום"], "LTR control table");
+
+// Assert large pure-LTR English table with a single stray RTL token stays LTR
+assert.equal(
+  ltrStrayTokenTable.getAttribute("dir"),
+  "ltr",
+  "LTR table with stray RTL token stays LTR"
+);
+assert.equal(
+  ltrStrayTokenTable.getAttribute("data-codex-rtl-table"),
+  "ltr",
+  "LTR table with stray RTL token marker"
+);
 
 // Assert streaming transition from LTR -> RTL
 assert.equal(streamTable.getAttribute("dir"), "ltr", "Stream table starts LTR");
@@ -680,18 +792,26 @@ assert.equal(
   "Editable ProseMirror table must remain untouched"
 );
 
-// Assert injected CSS rules for RTL tables and logical cell padding
+// Assert injected CSS rules for RTL tables, numeric LTR cells, and physical RTL padding
 assert.match(
   runtime.styleText,
   /#root table\[data-codex-rtl-table="rtl"\]\{direction:rtl!important;text-align:start!important\}/
 );
 assert.match(
   runtime.styleText,
-  /unicode-bidi:isolate!important/
+  /:not\(\[data-codex-rtl-numeric="1"\]\)\{direction:rtl!important;unicode-bidi:isolate!important\}/
 );
 assert.match(
   runtime.styleText,
-  /:not\(\[data-codex-rtl-align="center"\]\)\{text-align:start!important\}/
+  /\[data-codex-rtl-numeric="1"\]\{direction:ltr!important;unicode-bidi:isolate!important\}/
+);
+assert.match(
+  runtime.styleText,
+  /:not\(\[data-codex-rtl-numeric="1"\]\):not\(\[data-codex-rtl-align="center"\]\)\{text-align:start!important\}/
+);
+assert.match(
+  runtime.styleText,
+  /\[data-codex-rtl-numeric="1"\]:not\(\[data-codex-rtl-align="center"\]\)\{text-align:right!important\}/
 );
 assert.match(
   runtime.styleText,
@@ -699,19 +819,15 @@ assert.match(
 );
 assert.match(
   runtime.styleText,
-  /:not\(:last-child\)\{padding-inline-end:var\(--markdown-cell-gutter,1\.5rem\)!important\}/
+  /\{padding-right:0!important;padding-left:var\(--markdown-cell-gutter,1\.5rem\)!important\}/
 );
 assert.match(
   runtime.styleText,
-  /:first-child\{padding-inline-start:0!important\}/
-);
-assert.match(
-  runtime.styleText,
-  /:last-child\{padding-inline-end:0!important\}/
+  /:last-child\{padding-left:0!important\}/
 );
 assert.doesNotMatch(
   runtime.styleText,
-  /padding-left|padding-right/
+  /padding-inline-start|padding-inline-end/
 );
 assert.match(
   runtime.styleText,

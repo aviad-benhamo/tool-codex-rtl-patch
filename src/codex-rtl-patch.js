@@ -11,6 +11,7 @@
   var MANAGED_FLAG = "data-codex-rtl-managed";
   var TABLE_DIR_FLAG = "data-codex-rtl-table";
   var CELL_ALIGN_FLAG = "data-codex-rtl-align";
+  var NUMERIC_CELL_FLAG = "data-codex-rtl-numeric";
   var STYLE_ID = "codex-rtl-patch-styles";
   var INPUT_SEL = ".ProseMirror";
   var CODE_SEL =
@@ -93,7 +94,8 @@
       !el.hasAttribute(MANAGED_FLAG) &&
       !el.hasAttribute(RTL_SPLIT_FLAG) &&
       !el.hasAttribute(TABLE_DIR_FLAG) &&
-      !el.hasAttribute(CELL_ALIGN_FLAG)
+      !el.hasAttribute(CELL_ALIGN_FLAG) &&
+      !el.hasAttribute(NUMERIC_CELL_FLAG)
     ) {
       return;
     }
@@ -102,6 +104,7 @@
     el.removeAttribute(RTL_SPLIT_FLAG);
     el.removeAttribute(TABLE_DIR_FLAG);
     el.removeAttribute(CELL_ALIGN_FLAG);
+    el.removeAttribute(NUMERIC_CELL_FLAG);
     el.removeAttribute("dir");
     el.style.direction = "";
     el.style.textAlign = "";
@@ -192,16 +195,52 @@
 
   function detectTableDir(table) {
     var rows = getTableDirectRows(table);
+    var hasRtlHeader = false;
+    var rtlCells = 0;
+    var totalTextCells = 0;
     var parts = [];
     for (var i = 0; i < rows.length; i += 1) {
       var cells = getRowDirectCells(rows[i]);
       for (var j = 0; j < cells.length; j += 1) {
         var text = textWithoutCode(cells[j]);
-        if (text) parts.push(text);
+        if (!text || !text.trim()) continue;
+        totalTextCells += 1;
+        parts.push(text);
+        if (detectTextDir(text) === "rtl") {
+          rtlCells += 1;
+          if ((cells[j].tagName || "").toUpperCase() === "TH") {
+            hasRtlHeader = true;
+          }
+        }
       }
     }
     if (!parts.length) return null;
-    return detectTextDir(parts.join(" "));
+    if (hasRtlHeader || rtlCells >= 2 || (rtlCells >= 1 && totalTextCells <= 6)) {
+      return "rtl";
+    }
+    var strong = firstStrong(parts.join(" "));
+    if (strong) return strong;
+    return rtlCells > 0 ? "rtl" : null;
+  }
+
+  function isNumericMetricCell(cell) {
+    if (cell.querySelector && cell.querySelector(CODE_SEL)) return false;
+    var text = textWithoutCode(cell);
+    if (!text) return false;
+    var trimmed = text.trim();
+    if (!trimmed) return false;
+    if (!/[0-9]/.test(trimmed)) return false;
+    if (/[A-Za-z]/.test(trimmed)) return false;
+    for (var i = 0; i < trimmed.length; i += 1) {
+      if (isRTLChar(trimmed[i])) return false;
+    }
+    if (!/^[0-9+\-\u2212~$\u20AC\u00A3\u20AA<>\u2264\u2265\u00B1(\[.#]/.test(trimmed)) {
+      return false;
+    }
+    if (!/^[0-9\s.,:/+\-\u2212\u2013\u2014%$\u20AC\u00A3\u20AA~<>\u2264\u2265\u00B1\u00D7=\(\)\[\]#]+$/.test(trimmed)) {
+      return false;
+    }
+    return true;
   }
 
   function getExplicitCellAlign(cell) {
@@ -239,16 +278,30 @@
 
   function applyTableCellDir(cell) {
     var explicitAlign = getExplicitCellAlign(cell);
+    var isNumeric = isNumericMetricCell(cell);
     clearDir(cell);
     cell.setAttribute(MANAGED_FLAG, "1");
-    cell.setAttribute("dir", "rtl");
-    cell.style.direction = "rtl";
-    cell.style.unicodeBidi = "isolate";
-    if (explicitAlign === "center") {
-      cell.setAttribute(CELL_ALIGN_FLAG, "center");
-      cell.style.textAlign = "center";
+    if (isNumeric) {
+      cell.setAttribute(NUMERIC_CELL_FLAG, "1");
+      cell.setAttribute("dir", "ltr");
+      cell.style.direction = "ltr";
+      cell.style.unicodeBidi = "isolate";
+      if (explicitAlign === "center") {
+        cell.setAttribute(CELL_ALIGN_FLAG, "center");
+        cell.style.textAlign = "center";
+      } else {
+        cell.style.textAlign = "right";
+      }
     } else {
-      cell.style.textAlign = "start";
+      cell.setAttribute("dir", "rtl");
+      cell.style.direction = "rtl";
+      cell.style.unicodeBidi = "isolate";
+      if (explicitAlign === "center") {
+        cell.setAttribute(CELL_ALIGN_FLAG, "center");
+        cell.style.textAlign = "center";
+      } else {
+        cell.style.textAlign = "start";
+      }
     }
   }
 
@@ -370,12 +423,13 @@
       "#root [data-codex-rtl-plaintext=\"1\"]{unicode-bidi:isolate!important;text-align:start!important}",
       "#root table[data-codex-rtl-table=\"rtl\"]{direction:rtl!important;text-align:start!important}",
       "#root table[data-codex-rtl-table=\"rtl\"]>:is(thead,tbody,tfoot),#root table[data-codex-rtl-table=\"rtl\"]>tr,#root table[data-codex-rtl-table=\"rtl\"]>:is(thead,tbody,tfoot)>tr{direction:rtl!important}",
-      rtlCellSelector("") + "{direction:rtl!important;unicode-bidi:isolate!important}",
-      rtlCellSelector(":not([data-codex-rtl-align=\"center\"])") + "{text-align:start!important}",
+      rtlCellSelector(":not([data-codex-rtl-numeric=\"1\"])") + "{direction:rtl!important;unicode-bidi:isolate!important}",
+      rtlCellSelector("[data-codex-rtl-numeric=\"1\"]") + "{direction:ltr!important;unicode-bidi:isolate!important}",
+      rtlCellSelector(":not([data-codex-rtl-numeric=\"1\"]):not([data-codex-rtl-align=\"center\"])") + "{text-align:start!important}",
+      rtlCellSelector("[data-codex-rtl-numeric=\"1\"]:not([data-codex-rtl-align=\"center\"])") + "{text-align:right!important}",
       rtlCellSelector("[data-codex-rtl-align=\"center\"]") + "{text-align:center!important}",
-      rtlCellSelector(":not(:last-child)") + "{padding-inline-end:var(--markdown-cell-gutter,1.5rem)!important}",
-      rtlCellSelector(":first-child") + "{padding-inline-start:0!important}",
-      rtlCellSelector(":last-child") + "{padding-inline-end:0!important}"
+      rtlCellSelector("") + "{padding-right:0!important;padding-left:var(--markdown-cell-gutter,1.5rem)!important}",
+      rtlCellSelector(":last-child") + "{padding-left:0!important}"
     ].join("");
     document.head.appendChild(style);
   }
